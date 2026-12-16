@@ -114,6 +114,26 @@ describe('buildRemoteCommand', () => {
     expect(b.stdin).toBeUndefined();
   });
 
+  it('gives kubectl probes the terminal\'s kubeconfig without a login shell', () => {
+    // "kubectl installed but read nothing" while the same command worked in a
+    // terminal: the probe never saw the KUBECONFIG the profile exports.
+    const b = buildRemoteCommand(base, 'echo @@KPODS@@; kubectl get pods -A -o json');
+    expect(b.command).toContain('bash -ilc');          // asks the user's shell...
+    expect(b.command).toContain('TRNENV:');            // ...behind a marker, so banners stay out
+    expect(b.command).toContain('/etc/rancher/rke2/rke2.yaml');
+    expect(b.command).toContain('k3s kubectl');
+    expect(b.command.indexOf('TRNENV:')).toBeLessThan(b.command.indexOf('kubectl get pods'));
+  });
+
+  it('keeps non-cluster probes free of the kube prelude', () => {
+    expect(buildRemoteCommand(base, 'uptime').command).not.toContain('TRNENV');
+  });
+
+  it('resolves the kubeconfig after elevation, as the identity that runs kubectl', () => {
+    const b = buildRemoteCommand({ ...base, elevate: 'sudo' }, 'kubectl get nodes');
+    expect(b.command.indexOf('sudo -S')).toBeLessThan(b.command.indexOf('TRNENV'));
+  });
+
   it('quotes commands containing single quotes', () => {
     const b = buildRemoteCommand(base, `awk '{print $1}'`, { login: true });
     // Round-trips through the shell without ending the quoted string early.

@@ -200,6 +200,38 @@ export function shQuote(s: string): string {
 // absence is why "command not found" was the usual answer to a working command.
 const EXTRA_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/bin:/var/lib/rancher/rke2/bin:/snap/bin';
 
+// Make a parsed probe see the SAME cluster the user's terminal sees.
+//
+// Parsed probes skip the login shell (its banners would corrupt the output), so
+// they also missed whatever the profile sets up: KUBECONFIG, extra PATH entries,
+// a `kubectl` that is really `k3s kubectl`. The result was the classic "kubectl
+// is installed but read nothing" on a host where the very same command works in
+// a terminal. This prelude closes that gap, in order:
+//   1. ask the user's own interactive login shell (profile AND ~/.bashrc, since
+//      a login shell alone skips .bashrc, where KUBECONFIG usually lives) for
+//      its PATH and KUBECONFIG; values come back behind a marker, so banners
+//      cannot leak into the parsed output;
+//   2. if there is still no readable kubeconfig, try the login user's own
+//      ~/.kube/config (it differs from root's once commands are elevated), then
+//      the distro admin configs (RKE2, k3s, kubeadm);
+//   3. if there is no kubectl binary, fall back to the k3s / microk8s wrappers.
+// Runs AFTER elevation, so it describes the identity that actually runs kubectl.
+export function kubeEnvPrelude(loginUser: string): string {
+  const u = shQuote(loginUser);
+  return [
+    '__T=; command -v timeout >/dev/null 2>&1 && __T="timeout 10"',
+    `__L=; command -v bash >/dev/null 2>&1 && __L=$($__T bash -ilc '[ -r ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1; printf "\\nTRNENV:%s__TRN__%s\\n" "$PATH" "\${KUBECONFIG-}"' </dev/null 2>/dev/null | grep '^TRNENV:' | tail -n 1)`,
+    'if [ -n "$__L" ]; then __R=${__L#TRNENV:}; __LP=${__R%%"__TRN__"*}; __LK=${__R#*"__TRN__"}; [ -n "$__LP" ] && PATH="$__LP:$PATH"; [ -z "${KUBECONFIG-}" ] && [ -n "$__LK" ] && KUBECONFIG=$__LK; fi',
+    `if [ -z "\${KUBECONFIG-}" ] && [ ! -r "$HOME/.kube/config" ]; then __H=$(getent passwd ${u} 2>/dev/null | cut -d: -f6); for __F in "\${__H:-/home/${loginUser}}/.kube/config" /etc/rancher/rke2/rke2.yaml /etc/rancher/k3s/k3s.yaml /etc/kubernetes/admin.conf; do [ -r "$__F" ] && { KUBECONFIG=$__F; break; }; done; fi`,
+    'export PATH; [ -n "${KUBECONFIG-}" ] && export KUBECONFIG',
+    'if ! command -v kubectl >/dev/null 2>&1; then if command -v k3s >/dev/null 2>&1; then kubectl() { k3s kubectl "$@"; }; elif command -v microk8s >/dev/null 2>&1; then kubectl() { microk8s kubectl "$@"; }; fi; fi',
+  ].join('; ');
+}
+
+// Only probes that talk to the cluster pay for the prelude's extra shell start;
+// the frequent metric polls stay as cheap as they were.
+const NEEDS_KUBE_ENV = /\b(kubectl|helm)\b/;
+
 // Turn the caller's command into what actually goes over the wire: the shell it
 // runs in, plus any elevation. Pure and exported so the behaviour is testable
 // without a live host.
@@ -209,10 +241,12 @@ export function buildRemoteCommand(
   opts: { login?: boolean } = {}
 ): { command: string; stdin?: string; pty: boolean } {
   // A login shell for user-typed commands (their PATH, their profile); an
-  // explicit PATH for parsed probes, which profile banners would corrupt.
+  // explicit PATH for parsed probes, which profile banners would corrupt, plus
+  // the kube prelude so those probes still see the terminal's cluster.
+  const kube = NEEDS_KUBE_ENV.test(command) ? `${kubeEnvPrelude(vm.user)}; ` : '';
   const inner = opts.login
     ? `if command -v bash >/dev/null 2>&1; then exec bash -lc ${shQuote(command)}; else exec sh -lc ${shQuote(command)}; fi`
-    : `export PATH="$PATH:${EXTRA_PATH}"; ${command}`;
+    : `export PATH="$PATH:${EXTRA_PATH}"; ${kube}${command}`;
 
   const mode: Elevation = vm.user === 'root' ? 'none' : (vm.elevate || 'none');
   const pw = vm.elevatePassword ?? vm.password;

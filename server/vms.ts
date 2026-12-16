@@ -790,6 +790,10 @@ export const DISCOVER_HOST_CMD = [
   "(kubectl config current-context 2>&1 | head -c 160 || true)",
   "echo @@KUBEAUTH@@",
   "(kubectl auth can-i list pods --all-namespaces 2>&1 | head -c 160 || true)",
+  // The identity and kubeconfig the probe actually ran with, so an empty read
+  // can be compared directly against what the user's terminal uses.
+  "echo @@KUBECFG@@",
+  "echo \"$(id -un 2>/dev/null) ${KUBECONFIG:-$HOME/.kube/config}\"",
   "echo @@SYSTEMD@@",
   "(systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | head -50 || true)",
   "echo @@PORTS@@",
@@ -1013,6 +1017,7 @@ vmsRouter.post('/api/vms/discover', async (req, res) => {
   const kubeCheck = section(stdout, 'KUBECHECK').trim();
   const kubeContext = section(stdout, 'KUBECTX').trim();
   const kubeAuth = section(stdout, 'KUBEAUTH').trim();
+  const [kubeUser = '', kubeConfig = ''] = section(stdout, 'KUBECFG').trim().split(/\s+/, 2);
   const readCount = cluster.pods.length + cluster.services.length
     + cluster.deployments.length + cluster.nodes.length;
   // A status that is not a number is a failure: 'cut-short', 'unreadable', or
@@ -1028,8 +1033,10 @@ vmsRouter.post('/api/vms/discover', async (req, res) => {
   } else if (readCount === 0) {
     const detail = firstFailure || kubeCheck || 'kubectl produced no output';
     warning = `kubectl is installed but read nothing: ${String(detail).slice(0, 220)}`
+      + (kubeUser ? ` · ran as ${kubeUser} with ${kubeConfig || 'no kubeconfig'}` : '')
       + (kubeContext ? ` · context: ${kubeContext.slice(0, 60)}` : '')
-      + (/^no\b/i.test(kubeAuth) ? ' · this identity may not list pods (try the shield icon to run as root)' : '');
+      + (/^no\b/i.test(kubeAuth) ? ' · this identity may not list pods (try the shield icon to run as root)' : '')
+      + ' · if it works in your terminal, run `echo $KUBECONFIG; id -un` there and compare';
   } else if (firstFailure) {
     warning = `Some resource kinds could not be read: ${JSON.stringify(kinds)}.`;
   }
@@ -1072,7 +1079,7 @@ vmsRouter.post('/api/vms/discover', async (req, res) => {
     crictl, systemServices, listeningPorts,
     warning,
     // Everything needed to explain an empty view without guessing.
-    diagnostics: { truncated, kubectl: kubeCheck || null, context: kubeContext || null, canListPods: kubeAuth || null, kinds },
+    diagnostics: { truncated, kubectl: kubeCheck || null, context: kubeContext || null, canListPods: kubeAuth || null, ranAs: kubeUser || null, kubeconfig: kubeConfig || null, kinds },
   });
 });
 
